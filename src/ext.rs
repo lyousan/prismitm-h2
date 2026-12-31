@@ -166,15 +166,18 @@ impl HeadersPriority {
 // RX capture and TX emission without `http::HeaderMap` reordering.
 /// An ordered list of regular HTTP/2 header `(name, value)` pairs.
 ///
-/// On receive, `http2` attaches `OrderedHeaders` to the extensions of every
-/// decoded [`http::Request`] and [`http::Response`], preserving the exact wire
-/// arrival order (including interleaved duplicate header names and
-/// `sensitive` / never-indexed flags).
+/// On receive, `http2` attaches `OrderedHeaders` to the extensions of decoded
+/// regular requests (`HEADERS`), informational responses (`1xx`), and final
+/// responses (`HEADERS`), preserving the exact wire arrival order (including
+/// interleaved duplicate header names and `sensitive` / never-indexed flags).
+/// `PUSH_PROMISE` and trailers are not automatically populated with
+/// `OrderedHeaders`.
 ///
-/// On send, attaching `OrderedHeaders` to a [`http::Request`] or
-/// [`http::Response`] overrides its regular `HeaderMap` as the sole wire source
-/// for regular headers, encoding each pair in exact list order after the
-/// pseudo-headers.
+/// On send, attaching `OrderedHeaders` to a regular [`http::Request`],
+/// informational response (`1xx`), or final [`http::Response`] overrides its
+/// regular `HeaderMap` as the sole wire source for regular headers, encoding
+/// each pair in exact list order after the pseudo-headers (`PUSH_PROMISE` and
+/// trailers are outside this override scope).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OrderedHeaders(Vec<(HeaderName, HeaderValue)>);
 

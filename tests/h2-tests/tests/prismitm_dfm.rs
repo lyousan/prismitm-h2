@@ -243,53 +243,88 @@ async fn client_initial_connection_window_boundaries_and_16mib_cap() {
 async fn runtime_set_target_window_size_emits_sub_threshold_and_enforces_16mib_cap() {
     h2_support::trace_init!();
 
-    // Client runtime increments: +1, +32,765 (total +32,766), +over-cap (clamped to 16 MiB), +u32::MAX (no-op).
+    // Client runtime increments separated by real per-stream request/response progress barriers:
+    // +1, +32,765 (total +32,766), +over-cap (clamped to 16 MiB), +u32::MAX (no-op).
     let (io, mut srv) = mock::new();
     let srv_task = async move {
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
+
         srv.recv_frame(frames::window_update(0, 1)).await;
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/runtime-step-1")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+
         srv.recv_frame(frames::window_update(0, 32_765)).await;
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/runtime-step-2")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+
         srv.recv_frame(frames::window_update(
             0,
             MAX_CONN_WINDOW - (DEFAULT_CONN_WINDOW + 32_766),
         ))
         .await;
         srv.recv_frame(
-            frames::headers(1)
-                .request("GET", "https://example.com/runtime")
+            frames::headers(5)
+                .request("GET", "https://example.com/runtime-step-3")
                 .eos(),
         )
         .await;
-        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.send_frame(frames::headers(5).response(200).eos()).await;
+
+        // Already at 16 MiB ceiling: stream 7 must arrive directly with NO preceding WINDOW_UPDATE.
+        srv.recv_frame(
+            frames::headers(7)
+                .request("GET", "https://example.com/runtime-step-4")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(7).response(200).eos()).await;
     };
 
     let client_task = async move {
         let (mut client, mut conn) = client::handshake(io).await.unwrap();
-        conn.set_target_window_size(DEFAULT_CONN_WINDOW + 1);
-        conn.drive(tokio::task::yield_now()).await;
-        conn.set_target_window_size(DEFAULT_CONN_WINDOW + 32_766);
-        conn.drive(tokio::task::yield_now()).await;
-        conn.set_target_window_size(MAX_CONN_WINDOW + 999);
-        conn.drive(tokio::task::yield_now()).await;
-        // Already at 16 MiB ceiling: calling u32::MAX must not emit another WINDOW_UPDATE.
-        conn.set_target_window_size(u32::MAX);
 
-        let req = Request::get("https://example.com/runtime")
-            .body(())
-            .unwrap();
-        let (resp, send_stream) = client.send_request(req, true).unwrap();
-        let resp = conn.drive(resp).await.unwrap();
-        assert_eq!(resp.status(), 200);
-        drop(resp);
-        drop(send_stream);
+        let steps = [
+            (
+                DEFAULT_CONN_WINDOW + 1,
+                "https://example.com/runtime-step-1",
+            ),
+            (
+                DEFAULT_CONN_WINDOW + 32_766,
+                "https://example.com/runtime-step-2",
+            ),
+            (MAX_CONN_WINDOW + 999, "https://example.com/runtime-step-3"),
+            (u32::MAX, "https://example.com/runtime-step-4"),
+        ];
+
+        for (target, uri) in steps {
+            conn.set_target_window_size(target);
+            let req = Request::get(uri).body(()).unwrap();
+            let (resp, send_stream) = client.send_request(req, true).unwrap();
+            let resp = conn.drive(resp).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            drop(resp);
+            drop(send_stream);
+        }
+
         drop(client);
         conn.await.unwrap();
     };
 
     join(srv_task, client_task).await;
 
-    // Server initial & runtime increments: initial delta = 100 (< 32,767), runtime clamp at 16 MiB.
+    // Server initial & runtime increments: initial delta = 100 (< 32,767), runtime clamp at 16 MiB,
+    // followed by a no-op u32::MAX update verified by a second barrier stream.
     let (io, mut cli) = mock::new();
     let cli_task = async move {
         let settings = cli.assert_server_handshake().await;
@@ -297,7 +332,7 @@ async fn runtime_set_target_window_size_emits_sub_threshold_and_enforces_16mib_c
         cli.recv_frame(frames::window_update(0, 100)).await;
         cli.send_frame(
             frames::headers(1)
-                .request("GET", "https://example.com/srv-win")
+                .request("GET", "https://example.com/srv-win-1")
                 .eos(),
         )
         .await;
@@ -307,6 +342,15 @@ async fn runtime_set_target_window_size_emits_sub_threshold_and_enforces_16mib_c
         ))
         .await;
         cli.recv_frame(frames::headers(1).response(200).eos()).await;
+
+        cli.send_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/srv-win-2")
+                .eos(),
+        )
+        .await;
+        // Already at 16 MiB ceiling: response on stream 3 must arrive with NO extra WINDOW_UPDATE.
+        cli.recv_frame(frames::headers(3).response(200).eos()).await;
     };
 
     let srv_task = async move {
@@ -318,6 +362,13 @@ async fn runtime_set_target_window_size_emits_sub_threshold_and_enforces_16mib_c
         {
             let (_req, mut respond) = srv.accept().await.unwrap().unwrap();
             srv.set_target_window_size(RFC_MAX_WINDOW);
+            respond
+                .send_response(Response::builder().status(200).body(()).unwrap(), true)
+                .unwrap();
+        }
+        {
+            let (_req, mut respond) = srv.accept().await.unwrap().unwrap();
+            srv.set_target_window_size(u32::MAX);
             respond
                 .send_response(Response::builder().status(200).body(()).unwrap(), true)
                 .unwrap();
@@ -338,7 +389,7 @@ async fn steady_state_data_flow_control_coalescing_preserved_after_small_target_
     let srv_task = async move {
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
-        // Small explicit target delta = 1 must emit immediately.
+        // Small explicit target delta = 1 must emit immediately (total conn window = 65,536).
         srv.recv_frame(frames::window_update(0, 1)).await;
         srv.recv_frame(
             frames::headers(1)
@@ -347,12 +398,36 @@ async fn steady_state_data_flow_control_coalescing_preserved_after_small_target_
         )
         .await;
         srv.send_frame(frames::headers(1).response(200)).await;
+        // 3 * 16,384 = 49,152 bytes received -> peer-visible conn window = 16,384 (50% threshold = 8,192),
+        // stream 1 peer-visible window = 16,383 (50% threshold = 8,191).
         srv.send_frame(frames::data(1, &payload[..])).await;
         srv.send_frame(frames::data(1, &payload[..])).await;
         srv.send_frame(frames::data(1, &payload[..])).await;
-        // Steady-state DATA releases must still coalesce to >= 50% (32,768), NOT spam 16,384.
-        srv.recv_frame(frames::window_update(0, 32_768)).await;
-        srv.recv_frame(frames::window_update(1, 32_768)).await;
+
+        // Barrier 1: after first release_capacity(4,096) (< 8,192 conn threshold and < 8,191 stream threshold),
+        // stream 3 HEADERS MUST arrive directly with NO preceding connection or stream WINDOW_UPDATE.
+        // Because `recv.buffer_pending` runs strictly before `send.buffer_pending` in `Streams::poll_complete`,
+        // any leaked `force_conn_window_update = true` would emit WINDOW_UPDATE(0, 4_096) before HEADERS(3).
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/barrier-1")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+
+        // Barrier 2: after second release_capacity(4,096) (cumulative 8,192 >= 8,192 conn & >= 8,191 stream),
+        // exactly one WINDOW_UPDATE(0, 8_192) and one WINDOW_UPDATE(1, 8_192) precede stream 5 HEADERS.
+        srv.recv_frame(frames::window_update(0, 8_192)).await;
+        srv.recv_frame(frames::window_update(1, 8_192)).await;
+        srv.recv_frame(
+            frames::headers(5)
+                .request("GET", "https://example.com/barrier-2")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(5).response(200).eos()).await;
+
         srv.send_frame(frames::data(1, &payload[..]).eos()).await;
     };
 
@@ -365,7 +440,7 @@ async fn steady_state_data_flow_control_coalescing_preserved_after_small_target_
         let req = Request::get("https://example.com/coalesce")
             .body(())
             .unwrap();
-        let (resp_fut, _) = client.send_request(req, true).unwrap();
+        let (resp_fut, _send_stream_1) = client.send_request(req, true).unwrap();
 
         let drive_req = async move {
             let resp = resp_fut.await.unwrap();
@@ -374,18 +449,203 @@ async fn steady_state_data_flow_control_coalescing_preserved_after_small_target_
             let c2 = body.data().await.unwrap().unwrap();
             let c3 = body.data().await.unwrap().unwrap();
             assert_eq!(c1.len() + c2.len() + c3.len(), 16_384 * 3);
-            // Release 16,384 first, then another 16,384 -> coalesces to one 32,768 update.
-            body.flow_control().release_capacity(16_384).unwrap();
-            body.flow_control().release_capacity(16_384).unwrap();
+
+            // Step 1: release strictly below current 50% threshold (4,096 < 8,192) and cross real stream barrier.
+            body.flow_control().release_capacity(4_096).unwrap();
+            let mut client = client.ready().await.unwrap();
+            let (b1_fut, b1_stream) = client
+                .send_request(
+                    Request::get("https://example.com/barrier-1")
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            let b1_resp = b1_fut.await.unwrap();
+            assert_eq!(b1_resp.status(), 200);
+            drop((b1_resp, b1_stream));
+
+            // Step 2: release another 4,096 (cumulative 8,192 >= 8,192) and cross real stream barrier.
+            body.flow_control().release_capacity(4_096).unwrap();
+            let mut client = client.ready().await.unwrap();
+            let (b2_fut, b2_stream) = client
+                .send_request(
+                    Request::get("https://example.com/barrier-2")
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            let b2_resp = b2_fut.await.unwrap();
+            assert_eq!(b2_resp.status(), 200);
+            drop((b2_resp, b2_stream));
+
             let c4 = body.data().await.unwrap().unwrap();
             assert_eq!(c4.len(), 16_384);
             assert!(body.data().await.is_none());
+            drop(client);
         };
 
         join(async move { conn.await.unwrap() }, drive_req).await;
     };
 
     join(srv_task, client_task).await;
+}
+
+#[tokio::test]
+async fn same_connection_window_clamp_oversized_headers_431_and_control_streams_succeed() {
+    h2_support::trace_init!();
+
+    let (client_duplex, server_duplex) = tokio::io::duplex(256 * 1024);
+    let (client_io, client_wire) = TapIo::new(client_duplex);
+
+    // Stream 1: oversized EOS request (> server max_header_list_size = 1024) -> 431 protection.
+    let oversized_req_headers = vec![
+        hdr("x-oversized-1", &"A".repeat(400)),
+        hdr("x-oversized-2", &"B".repeat(400)),
+        hdr("x-oversized-3", &"C".repeat(400)),
+    ];
+
+    // Stream 3: concurrent in-budget control stream with interleaved duplicate & sensitive headers -> 200.
+    let s3_req_headers = vec![
+        hdr("x-a", "s3-1"),
+        hdr("x-b", "s3-mid"),
+        hdr("x-a", "s3-2"),
+        sensitive_hdr("authorization", "Bearer secret-s3"),
+        hdr("x-z", "s3-tail"),
+    ];
+
+    // Stream 5: subsequent reused stream after 431 protection -> 200.
+    let s5_req_headers = vec![
+        hdr("x-reused", "s5-head"),
+        hdr("x-k", "s5-1"),
+        hdr("x-m", "s5-mid"),
+        hdr("x-k", "s5-2"),
+    ];
+
+    let resp_headers_for = |tag: &str| {
+        vec![
+            hdr("x-resp-a", &format!("{tag}-1")),
+            hdr("x-resp-b", &format!("{tag}-mid")),
+            hdr("x-resp-a", &format!("{tag}-2")),
+            sensitive_hdr("set-cookie", &format!("sid={tag}; HttpOnly")),
+        ]
+    };
+
+    let expected_s3_req = header_pairs_as_strings(&OrderedHeaders::new(s3_req_headers.clone()));
+    let expected_s5_req = header_pairs_as_strings(&OrderedHeaders::new(s5_req_headers.clone()));
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = server::Builder::new()
+            .max_header_list_size(1024)
+            .handshake::<_, Bytes>(server_duplex)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while let Some(res) = conn.accept().await {
+            let (req, mut respond) = res.unwrap();
+            let stream_id = respond.stream_id().as_u32();
+            let path = req.uri().path().to_string();
+            let rx_ordered = req
+                .extensions()
+                .get::<OrderedHeaders>()
+                .expect("server RX must attach OrderedHeaders on surviving control streams")
+                .clone();
+            seen.push((
+                stream_id,
+                path.clone(),
+                header_pairs_as_strings(&rx_ordered),
+            ));
+
+            let mut resp = Response::builder().status(200).body(()).unwrap();
+            resp.extensions_mut()
+                .insert(OrderedHeaders::new(resp_headers_for(&path)));
+            respond.send_response(resp, true).unwrap();
+        }
+        seen
+    });
+
+    // Exceed 16 MiB connection target on the exact same connection to verify 16,711,681 clamp jointly.
+    let (mut client, conn) = client::Builder::new()
+        .initial_connection_window_size(u32::MAX)
+        .handshake::<_, Bytes>(client_io)
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move { conn.await.unwrap() });
+
+    let build_req = |path: &str, ordered: Vec<(HeaderName, HeaderValue)>| {
+        let mut req = Request::get(format!("https://example.com{path}"))
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(OrderedHeaders::new(ordered));
+        req
+    };
+
+    // Submit stream 1 (oversized EOS -> 431) and stream 3 (in-budget -> 200) concurrently on same conn.
+    let (f1, s1) = client
+        .send_request(build_req("/oversized", oversized_req_headers), true)
+        .unwrap();
+    let (f3, s3) = client
+        .send_request(build_req("/control-3", s3_req_headers), true)
+        .unwrap();
+    assert_eq!(s1.stream_id().as_u32(), 1);
+    assert_eq!(s3.stream_id().as_u32(), 3);
+    drop((s1, s3));
+
+    let (r1, r3) = tokio::join!(f1, f3);
+    let r1 = r1.unwrap();
+    assert_eq!(
+        r1.status(),
+        431,
+        "stream 1 exceeding server max_header_list_size must receive 431"
+    );
+    drop(r1);
+
+    let r3 = r3.unwrap();
+    assert_eq!(r3.status(), 200);
+    assert_eq!(
+        header_pairs_as_strings(r3.extensions().get::<OrderedHeaders>().unwrap()),
+        header_pairs_as_strings(&OrderedHeaders::new(resp_headers_for("/control-3")))
+    );
+    drop(r3);
+
+    // Subsequent reused stream 5 on the same connection after 431 protection must also succeed.
+    let (f5, s5) = client
+        .send_request(build_req("/control-5", s5_req_headers), true)
+        .unwrap();
+    assert_eq!(s5.stream_id().as_u32(), 5);
+    drop(s5);
+
+    let r5 = f5.await.unwrap();
+    assert_eq!(r5.status(), 200);
+    assert_eq!(
+        header_pairs_as_strings(r5.extensions().get::<OrderedHeaders>().unwrap()),
+        header_pairs_as_strings(&OrderedHeaders::new(resp_headers_for("/control-5")))
+    );
+    drop(r5);
+
+    drop(client);
+    conn_task.await.unwrap();
+    let seen = server_task.await.unwrap();
+
+    // Stream 1 was intercepted by 431 protection; only streams 3 and 5 reached server accept().
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (3, "/control-3".to_string(), expected_s3_req));
+    assert_eq!(seen[1], (5, "/control-5".to_string(), expected_s5_req));
+
+    // Verify wire frames on this exact connection: clamped WINDOW_UPDATE(0, 16_711_681) and streams [1, 3, 5].
+    let frames = parse_client_frames(&client_wire.lock().unwrap());
+    assert_eq!(
+        conn_window_updates(&frames),
+        vec![MAX_INITIAL_CONN_DELTA],
+        "over-16 MiB connection target must emit exact clamped WINDOW_UPDATE(0, 16_711_681)"
+    );
+    let header_streams: Vec<u32> = frames
+        .iter()
+        .filter(|f| f.kind == FRAME_HEADERS)
+        .map(|f| f.stream_id)
+        .collect();
+    assert_eq!(header_streams, vec![1, 3, 5]);
 }
 
 // ============================================================================
@@ -831,11 +1091,12 @@ async fn ordered_headers_rejects_illegal_rfc9113_headers_without_polluting_other
             let err = respond.send_response(bad_resp, true).unwrap_err();
             assert_eq!(err.to_string(), "user error: malformed headers");
 
-            // Valid response after rejected attempts must succeed cleanly.
+            // Valid response after rejected attempts must succeed cleanly with legal regular headers.
             let mut ok_resp = Response::builder().status(200).body(()).unwrap();
             ok_resp.extensions_mut().insert(OrderedHeaders::new(vec![
                 hdr("x-ok", "after-reject"),
-                hdr("te", "trailers"),
+                hdr("x-resp-b", "mid"),
+                hdr("x-ok", "after-reject-2"),
             ]));
             respond.send_response(ok_resp, true).unwrap();
             rx_ordered
@@ -903,7 +1164,8 @@ async fn ordered_headers_rejects_illegal_rfc9113_headers_without_polluting_other
             header_pairs_as_strings(resp.extensions().get::<OrderedHeaders>().unwrap()),
             vec![
                 ("x-ok".to_string(), "after-reject".to_string(), false),
-                ("te".to_string(), "trailers".to_string(), false),
+                ("x-resp-b".to_string(), "mid".to_string(), false),
+                ("x-ok".to_string(), "after-reject-2".to_string(), false),
             ]
         );
     }

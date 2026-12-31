@@ -485,7 +485,11 @@ where
     ///
     /// The default value is 65,535. The automatic small-DATA-frame budget is
     /// updated to match this target. A `size` above 16 MiB (16,777,216), the
-    /// fork connection-window hard cap, is clamped to 16 MiB.
+    /// fork connection-window hard cap (maximum initial `WINDOW_UPDATE`
+    /// increment of 16,711,681 over the 65,535 default), is clamped to 16 MiB.
+    /// Stream-level `SETTINGS_INITIAL_WINDOW_SIZE` configured via
+    /// [`set_initial_window_size`](Self::set_initial_window_size) retains the
+    /// 2<sup>31</sup> - 1 limit.
     ///
     /// See [`FlowControl`] documentation for more details.
     ///
@@ -740,8 +744,13 @@ impl Builder {
     /// The initial window of a connection is used as part of flow control. For more details,
     /// see [`FlowControl`].
     ///
-    /// The default value is 65,535. A `size` above 2<sup>31</sup> - 1, the
-    /// largest window [RFC 9113 §6.9.1] allows, is treated as 2<sup>31</sup> - 1.
+    /// The default value is 65,535. While [RFC 9113 §6.9.1] allows flow-control
+    /// windows up to 2<sup>31</sup> - 1, this fork enforces a 16 MiB
+    /// (16,777,216) connection-level hard cap (maximum initial `WINDOW_UPDATE`
+    /// increment of 16,711,681 over the 65,535 default); any larger `size` is
+    /// clamped to 16 MiB. Stream-level `SETTINGS_INITIAL_WINDOW_SIZE` configured
+    /// via [`initial_window_size`](Self::initial_window_size) retains the
+    /// 2<sup>31</sup> - 1 limit.
     ///
     /// [`FlowControl`]: ../struct.FlowControl.html
     /// [RFC 9113 §6.9.1]: https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1
