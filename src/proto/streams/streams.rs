@@ -17,7 +17,7 @@ use super::{
     store::{self, Entry, Resolve, Store},
     sync::Mutex,
 };
-use crate::ext::HeadersPriority;
+use crate::ext::{HeadersPriority, OrderedHeaders};
 use crate::{
     client,
     codec::{Codec, SendError, UserError},
@@ -149,6 +149,9 @@ where
     }
 
     pub fn set_target_connection_window_size(&mut self, size: WindowSize) -> Result<(), Reason> {
+        // PRISMITM-DFM: enforce fork-wide 16 MiB connection window ceiling before
+        // receive accounting and DataFrameBudget::Auto update.
+        let size = size.min(super::MAX_CONNECTION_WINDOW_SIZE);
         let mut me = self.inner.lock();
         let me = &mut *me;
 
@@ -321,6 +324,8 @@ where
 
         let protocol = request.extensions_mut().remove::<Protocol>();
         let request_priority = request.extensions_mut().remove::<HeadersPriority>();
+        // PRISMITM-DFM: extract OrderedHeaders before clearing extensions.
+        let ordered_headers = request.extensions_mut().remove::<OrderedHeaders>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -381,6 +386,7 @@ where
             stream_id,
             request,
             protocol,
+            ordered_headers,
             end_of_stream,
             me.headers_pseudo_order.clone(),
             priority.and_then(headers_priority::fixed_dependency),
@@ -1429,6 +1435,8 @@ impl<B> StreamRef<B> {
         mut response: Response<()>,
         end_of_stream: bool,
     ) -> Result<(), UserError> {
+        // PRISMITM-DFM: extract OrderedHeaders before clearing extensions.
+        let ordered_headers = response.extensions_mut().remove::<OrderedHeaders>();
         // Clear before taking lock, incase extensions contain a StreamRef.
         response.extensions_mut().clear();
         let mut me = self.opaque.inner.lock();
@@ -1440,7 +1448,12 @@ impl<B> StreamRef<B> {
         let send_buffer = &mut *send_buffer;
 
         me.counts.transition(stream, |counts, stream| {
-            let frame = server::Peer::convert_send_message(stream.id, response, end_of_stream);
+            let frame = server::Peer::convert_send_message(
+                stream.id,
+                response,
+                ordered_headers,
+                end_of_stream,
+            )?;
 
             actions
                 .send

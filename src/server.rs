@@ -484,8 +484,8 @@ where
     /// out until the number of "in flight" bytes drops below `size`.
     ///
     /// The default value is 65,535. The automatic small-DATA-frame budget is
-    /// updated to match this target. A `size` above 2<sup>31</sup> - 1, the
-    /// largest window [RFC 9113 §6.9.1] allows, is treated as 2<sup>31</sup> - 1.
+    /// updated to match this target. A `size` above 16 MiB (16,777,216), the
+    /// fork connection-window hard cap, is clamped to 16 MiB.
     ///
     /// See [`FlowControl`] documentation for more details.
     ///
@@ -493,8 +493,9 @@ where
     /// [library level]: ../index.html#flow-control
     /// [RFC 9113 §6.9.1]: https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1
     pub fn set_target_window_size(&mut self, size: u32) {
+        // PRISMITM-DFM: enforce fork-wide 16 MiB hard cap on connection target window size.
         self.connection
-            .set_target_window_size(size.min(proto::MAX_WINDOW_SIZE));
+            .set_target_window_size(size.min(proto::MAX_CONNECTION_WINDOW_SIZE));
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
@@ -1242,7 +1243,7 @@ impl<B: Buf> SendResponse<B> {
     /// - The response status code is not in the 1xx range
     /// - The final response has already been sent
     /// - There is a connection-level error
-    pub fn send_informational(&mut self, response: Response<()>) -> Result<(), crate::Error> {
+    pub fn send_informational(&mut self, mut response: Response<()>) -> Result<(), crate::Error> {
         let stream_id = self.inner.stream_id();
         #[cfg(feature = "tracing")]
         let status = response.status();
@@ -1270,9 +1271,18 @@ impl<B: Buf> SendResponse<B> {
             stream_id
         );
 
+        // PRISMITM-DFM: extract OrderedHeaders before clearing extensions on 1xx responses.
+        let ordered_headers = response
+            .extensions_mut()
+            .remove::<crate::ext::OrderedHeaders>();
+        response.extensions_mut().clear();
+
         let frame = Peer::convert_send_message(
-            stream_id, response, false, // NOT end_of_stream for informational responses
-        );
+            stream_id,
+            response,
+            ordered_headers,
+            false, // NOT end_of_stream for informational responses
+        )?;
 
         tracing::trace!(
             "sending interim informational headers frame for stream: {:?}",
@@ -1631,8 +1641,9 @@ impl Peer {
     pub fn convert_send_message(
         id: StreamId,
         response: Response<()>,
+        ordered_headers: Option<crate::ext::OrderedHeaders>,
         end_of_stream: bool,
-    ) -> frame::Headers {
+    ) -> Result<frame::Headers, UserError> {
         use http::response::Parts;
 
         // Extract the components of the HTTP request
@@ -1648,13 +1659,18 @@ impl Peer {
         let pseudo = Pseudo::response(status);
 
         // Create the HEADERS frame
-        let mut frame = frame::Headers::new(id, pseudo, headers);
+        // PRISMITM-DFM: when OrderedHeaders is present, encode it as the sole
+        // wire source for regular headers; otherwise keep the HeaderMap path.
+        let mut frame = match ordered_headers {
+            Some(ordered) => frame::Headers::try_new_ordered(id, pseudo, ordered)?,
+            None => frame::Headers::new(id, pseudo, headers),
+        };
 
         if end_of_stream {
             frame.set_end_stream()
         }
 
-        frame
+        Ok(frame)
     }
 
     pub fn convert_push_message(

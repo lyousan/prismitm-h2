@@ -136,7 +136,7 @@
 //! [`Error`]: ../struct.Error.html
 
 use crate::codec::{Codec, SendError, UserError};
-use crate::ext::{HeadersPriority, Protocol};
+use crate::ext::{HeadersPriority, OrderedHeaders, Protocol};
 #[cfg(feature = "unstable")]
 use crate::frame::ExperimentalSettings;
 use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
@@ -1754,8 +1754,8 @@ where
     /// out until the number of "in flight" bytes drops below `size`.
     ///
     /// The default value is 65,535. The automatic small-DATA-frame budget is
-    /// updated to match this target. A `size` above 2<sup>31</sup> - 1, the
-    /// largest window [RFC 9113 §6.9.1] allows, is treated as 2<sup>31</sup> - 1.
+    /// updated to match this target. A `size` above 16 MiB (16,777,216), the
+    /// fork connection-window hard cap, is clamped to 16 MiB.
     ///
     /// See [`FlowControl`] documentation for more details.
     ///
@@ -1763,8 +1763,9 @@ where
     /// [library level]: ../index.html#flow-control
     /// [RFC 9113 §6.9.1]: https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1
     pub fn set_target_window_size(&mut self, size: u32) {
+        // PRISMITM-DFM: enforce fork-wide 16 MiB hard cap on connection target window size.
         self.inner
-            .set_target_window_size(size.min(proto::MAX_WINDOW_SIZE));
+            .set_target_window_size(size.min(proto::MAX_CONNECTION_WINDOW_SIZE));
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
@@ -2070,6 +2071,7 @@ impl Peer {
         id: StreamId,
         request: Request<()>,
         protocol: Option<Protocol>,
+        ordered_headers: Option<OrderedHeaders>,
         end_of_stream: bool,
         pseudo_order: Option<PseudoOrder>,
         stream_dependency: Option<StreamDependency>,
@@ -2127,7 +2129,12 @@ impl Peer {
         }
 
         // Create the HEADERS frame
-        let mut headers_frame = Headers::new(id, pseudo, headers);
+        // PRISMITM-DFM: when OrderedHeaders is present, encode it as the sole
+        // wire source for regular headers; otherwise keep the HeaderMap path.
+        let mut headers_frame = match ordered_headers {
+            Some(ordered) => Headers::try_new_ordered(id, pseudo, ordered)?,
+            None => Headers::new(id, pseudo, headers),
+        };
         if let Some(stream_dep) = stream_dependency {
             headers_frame.set_stream_dependency(stream_dep);
         }

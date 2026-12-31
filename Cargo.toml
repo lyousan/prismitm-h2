@@ -85,7 +85,13 @@ tokio = { version = "1", features = [
 ] }
 env_logger = { version = "0.11", default-features = false }
 
-tokio-rustls = "0.26"
+# PRISMITM-DFM: switch dev-dependency from default aws-lc-rs to ring to keep
+# zero aws-lc-rs across all dependency trees (ADR-0026 §3).
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "logging",
+    "tls12",
+    "ring",
+] }
 webpki-roots = "1"
 
 [lints.rust]

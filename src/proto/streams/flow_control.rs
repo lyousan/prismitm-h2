@@ -108,6 +108,19 @@ impl FlowControl {
         }
     }
 
+    // PRISMITM-DFM: return any positive unclaimed capacity without the 50%
+    // coalescing threshold so explicit connection target window increases
+    // (including increments < 32,767) emit an exact connection WINDOW_UPDATE.
+    pub fn unclaimed_capacity_unthresholded(&self) -> Option<WindowSize> {
+        let available = self.available;
+
+        if self.window_size >= available {
+            return None;
+        }
+
+        Some((available.0 - self.window_size.0) as WindowSize)
+    }
+
     /// Increase the window size.
     ///
     /// This is called after receiving a WINDOW_UPDATE frame

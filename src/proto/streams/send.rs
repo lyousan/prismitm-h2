@@ -88,11 +88,13 @@ impl Send {
         {
             tracing::debug!("illegal connection-specific headers found");
             return Err(UserError::MalformedHeaders);
-        } else if let Some(te) = fields.get(http::header::TE)
-            && te != "trailers"
-        {
-            tracing::debug!("illegal connection-specific headers found");
-            return Err(UserError::MalformedHeaders);
+        }
+        // PRISMITM-DFM: validate every TE header value (RFC 9113 §8.2.2), including duplicates.
+        for te in fields.get_all(http::header::TE) {
+            if te != "trailers" {
+                tracing::debug!("illegal connection-specific headers found");
+                return Err(UserError::MalformedHeaders);
+            }
         }
         Ok(())
     }

@@ -31,6 +31,8 @@ pub type WindowSize = u32;
 
 // Constants
 pub const MAX_WINDOW_SIZE: WindowSize = (1 << 31) - 1; // i32::MAX as u32
+// PRISMITM-DFM: fork-wide 16 MiB OOM hard ceiling for connection-level target window size.
+pub const MAX_CONNECTION_WINDOW_SIZE: WindowSize = 16 * 1024 * 1024;
 pub const DEFAULT_REMOTE_RESET_STREAM_MAX: usize = 20;
 pub const DEFAULT_LOCAL_RESET_COUNT_MAX: usize = 1024;
 // Approximately the memory occupied by one buffered DATA event. Payloads

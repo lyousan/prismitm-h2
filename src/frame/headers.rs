@@ -1,5 +1,6 @@
 use super::{StreamDependency, StreamId, WindowUpdate, util};
-use crate::ext::Protocol;
+// PRISMITM-DFM: wire-ordered regular headers support.
+use crate::ext::{OrderedHeaders, Protocol};
 use crate::frame::{Error, Frame, Head, Kind};
 use crate::hpack::{self, BytesStr};
 use crate::tracing;
@@ -201,19 +202,42 @@ impl PseudoOrderBuilder {
     }
 }
 
+// PRISMITM-DFM: regular header iterator supporting default HeaderMap or
+// explicit wire-ordered OrderedHeaders without HeaderMap regrouping.
+#[derive(Debug)]
+enum HeaderFieldsIter {
+    Map(header::IntoIter<HeaderValue>),
+    Ordered(std::vec::IntoIter<(HeaderName, HeaderValue)>),
+}
+
+impl Iterator for HeaderFieldsIter {
+    type Item = (Option<HeaderName>, HeaderValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            HeaderFieldsIter::Map(iter) => iter.next(),
+            HeaderFieldsIter::Ordered(iter) => iter.next().map(|(name, value)| (Some(name), value)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Iter {
     /// Pseudo headers
     pseudo: Option<Pseudo>,
 
     /// Header fields
-    fields: header::IntoIter<HeaderValue>,
+    fields: HeaderFieldsIter,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 struct HeaderBlock {
     /// The decoded header fields
     fields: HeaderMap,
+
+    // PRISMITM-DFM: exact wire-order regular header list captured on RX or
+    // supplied via `ext::OrderedHeaders` on TX.
+    ordered_fields: Option<OrderedHeaders>,
 
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
@@ -230,6 +254,19 @@ struct HeaderBlock {
     /// Set when a decoded field makes the HTTP message malformed. HPACK
     /// decoding still continues so the connection-level table stays in sync.
     is_malformed: bool,
+}
+
+// PRISMITM-DFM: keep frame equality aligned with upstream HeaderBlock semantics
+// (comparing pseudo, HeaderMap, size/malformed flags) so decoded frames with
+// captured `ordered_fields` remain equal to constructed `Headers::new` frames.
+impl PartialEq for HeaderBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+            && self.is_over_size == other.is_over_size
+            && self.pseudo == other.pseudo
+            && self.decoded_size == other.decoded_size
+            && self.is_malformed == other.is_malformed
+    }
 }
 
 #[derive(Debug)]
@@ -254,6 +291,7 @@ impl Headers {
             header_block: HeaderBlock {
                 decoded_size: calculate_header_list_size(&pseudo, &fields),
                 fields,
+                ordered_fields: None,
                 is_over_size: false,
                 pseudo,
                 is_malformed: false,
@@ -261,6 +299,37 @@ impl Headers {
             flags: HeadersFlag::default(),
             initial_stream_window_update: None,
         }
+    }
+
+    // PRISMITM-DFM: build a HEADERS frame whose wire regular headers come
+    // strictly from `ordered`, while deriving a checked HeaderMap for existing
+    // validation and size accounting.
+    pub(crate) fn try_new_ordered(
+        stream_id: StreamId,
+        pseudo: Pseudo,
+        ordered: OrderedHeaders,
+    ) -> Result<Self, crate::codec::UserError> {
+        let mut fields = HeaderMap::new();
+        for (name, value) in ordered.iter() {
+            if fields.try_append(name.clone(), value.clone()).is_err() {
+                return Err(crate::codec::UserError::MalformedHeaders);
+            }
+        }
+        let decoded_size = calculate_header_list_size(&pseudo, &fields);
+        Ok(Headers {
+            stream_id,
+            stream_dep: None,
+            header_block: HeaderBlock {
+                fields,
+                ordered_fields: Some(ordered),
+                is_over_size: false,
+                pseudo,
+                decoded_size,
+                is_malformed: false,
+            },
+            flags: HeadersFlag::default(),
+            initial_stream_window_update: None,
+        })
     }
 
     pub fn trailers(stream_id: StreamId, fields: HeaderMap) -> Self {
@@ -273,6 +342,7 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 fields,
+                ordered_fields: None,
                 is_over_size: false,
                 pseudo: Pseudo::default(),
                 decoded_size,
@@ -345,6 +415,8 @@ impl Headers {
             stream_dep,
             header_block: HeaderBlock {
                 fields: HeaderMap::with_capacity(capacity),
+                // PRISMITM-DFM: collect wire-ordered regular headers across HEADERS + CONTINUATION.
+                ordered_fields: Some(OrderedHeaders::default()),
                 is_over_size: false,
                 pseudo: Pseudo::default(),
                 decoded_size: 0,
@@ -390,8 +462,20 @@ impl Headers {
         self.header_block.is_over_size
     }
 
+    // PRISMITM-DFM: retain `into_parts` for `unstable` API compatibility while
+    // internal RX calls `into_parts_with_order`.
+    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub fn into_parts(self) -> (Pseudo, HeaderMap) {
         (self.header_block.pseudo, self.header_block.fields)
+    }
+
+    // PRISMITM-DFM: crate-private extractor retaining wire-ordered regular headers.
+    pub(crate) fn into_parts_with_order(self) -> (Pseudo, HeaderMap, Option<OrderedHeaders>) {
+        (
+            self.header_block.pseudo,
+            self.header_block.fields,
+            self.header_block.ordered_fields,
+        )
     }
 
     #[cfg(feature = "unstable")]
@@ -564,6 +648,7 @@ impl PushPromise {
             header_block: HeaderBlock {
                 decoded_size: calculate_header_list_size(&pseudo, &fields),
                 fields,
+                ordered_fields: None,
                 is_over_size: false,
                 pseudo,
                 is_malformed: false,
@@ -655,6 +740,7 @@ impl PushPromise {
             flags,
             header_block: HeaderBlock {
                 fields: HeaderMap::with_capacity(capacity),
+                ordered_fields: None,
                 is_over_size: false,
                 pseudo: Pseudo::default(),
                 decoded_size: 0,
@@ -1140,6 +1226,10 @@ impl HeaderBlock {
                     if self.decoded_size >= max_header_list_size && !self.is_over_size {
                         tracing::trace!("load_hpack; header list size over max");
                         self.is_over_size = true;
+                        // PRISMITM-DFM: release collected ordered headers once over-size.
+                        if let Some(ordered) = self.ordered_fields.as_mut() {
+                            ordered.clear();
+                        }
                     }
                     ControlFlow::Continue(())
                 }
@@ -1212,11 +1302,20 @@ impl HeaderBlock {
                     } else {
                         reg = true;
 
-                        if !self.is_over_size && self.fields.try_append(name, value).is_err() {
-                            // HeaderMap capacity exceeded — treat as over-size
-                            // so the stream is rejected downstream (RST_STREAM / 431)
-                            // instead of panicking on the 24,577th unique header.
-                            self.is_over_size = true;
+                        if !self.is_over_size {
+                            if self.fields.try_append(name.clone(), value.clone()).is_err() {
+                                // HeaderMap capacity exceeded — treat as over-size
+                                // so the stream is rejected downstream (RST_STREAM / 431)
+                                // instead of panicking on the 24,577th unique header.
+                                self.is_over_size = true;
+                                // PRISMITM-DFM: drop collected ordered headers once over-size.
+                                if let Some(ordered) = self.ordered_fields.as_mut() {
+                                    ordered.clear();
+                                }
+                            } else if let Some(ordered) = self.ordered_fields.as_mut() {
+                                // PRISMITM-DFM: record accepted regular header in exact wire order.
+                                ordered.push(name, value);
+                            }
                         }
                     }
                 }
@@ -1253,9 +1352,15 @@ impl HeaderBlock {
     fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
         let mut hpack = encoder.take_scratch();
         hpack.clear();
+        // PRISMITM-DFM: encode OrderedHeaders in exact supplied order when present;
+        // otherwise preserve the default HeaderMap path.
+        let fields = match self.ordered_fields {
+            Some(ordered) => HeaderFieldsIter::Ordered(ordered.into_iter()),
+            None => HeaderFieldsIter::Map(self.fields.into_iter()),
+        };
         let headers = Iter {
             pseudo: Some(self.pseudo),
-            fields: self.fields.into_iter(),
+            fields,
         };
 
         encoder.encode(headers, &mut hpack);
