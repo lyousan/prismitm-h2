@@ -180,7 +180,12 @@ async fn builder_clamps_out_of_range_values() {
                 .max_frame_size(16_777_215)
                 .initial_window_size(max),
         );
-        srv.recv_frame(frames::window_update(0, max - 65_535)).await;
+        // PRISMITM-DFM: fork-wide 16 MiB (16,777,216) OOM hard cap on
+        // connection-level target window size (delta = 16,711,681); stream
+        // SETTINGS_INITIAL_WINDOW_SIZE retains RFC 2^31 - 1 clamping above.
+        const MAX_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+        srv.recv_frame(frames::window_update(0, MAX_CONN_WINDOW - 65_535))
+            .await;
         srv.recv_frame(
             frames::headers(max)
                 .request("GET", "https://example.com/")

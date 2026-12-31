@@ -4,6 +4,8 @@ use crate::StreamId;
 use crate::hpack::BytesStr;
 
 use bytes::Bytes;
+// PRISMITM-DFM: wire-ordered regular header list extension.
+use http::header::{HeaderName, HeaderValue};
 use std::fmt;
 
 /// Represents the `:protocol` pseudo-header used by
@@ -157,5 +159,100 @@ impl HeadersPriority {
     /// Returns whether the dependency is exclusive.
     pub const fn is_exclusive(&self) -> bool {
         self.is_exclusive
+    }
+}
+
+// PRISMITM-DFM: wire-ordered regular HTTP/2 headers extension for full-stream
+// RX capture and TX emission without `http::HeaderMap` reordering.
+/// An ordered list of regular HTTP/2 header `(name, value)` pairs.
+///
+/// On receive, `http2` attaches `OrderedHeaders` to the extensions of decoded
+/// regular requests (`HEADERS`), informational responses (`1xx`), and final
+/// responses (`HEADERS`), preserving the exact wire arrival order (including
+/// interleaved duplicate header names and `sensitive` / never-indexed flags).
+/// `PUSH_PROMISE` and trailers are not automatically populated with
+/// `OrderedHeaders`.
+///
+/// On send, attaching `OrderedHeaders` to a regular [`http::Request`],
+/// informational response (`1xx`), or final [`http::Response`] overrides its
+/// regular `HeaderMap` as the sole wire source for regular headers, encoding
+/// each pair in exact list order after the pseudo-headers (`PUSH_PROMISE` and
+/// trailers are outside this override scope).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrderedHeaders(Vec<(HeaderName, HeaderValue)>);
+
+impl OrderedHeaders {
+    /// Creates an `OrderedHeaders` from a list of `(HeaderName, HeaderValue)` pairs.
+    pub fn new(headers: Vec<(HeaderName, HeaderValue)>) -> Self {
+        Self(headers)
+    }
+
+    /// Returns the headers as a slice in wire order.
+    pub fn as_slice(&self) -> &[(HeaderName, HeaderValue)] {
+        &self.0
+    }
+
+    /// Consumes `self` and returns the inner `Vec`.
+    pub fn into_inner(self) -> Vec<(HeaderName, HeaderValue)> {
+        self.0
+    }
+
+    /// Returns an iterator over header pairs in wire order.
+    pub fn iter(&self) -> std::slice::Iter<'_, (HeaderName, HeaderValue)> {
+        self.0.iter()
+    }
+
+    /// Returns the number of regular header pairs.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if there are no regular header pairs.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, name: HeaderName, value: HeaderValue) {
+        self.0.push((name, value));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl From<Vec<(HeaderName, HeaderValue)>> for OrderedHeaders {
+    fn from(headers: Vec<(HeaderName, HeaderValue)>) -> Self {
+        Self(headers)
+    }
+}
+
+impl From<OrderedHeaders> for Vec<(HeaderName, HeaderValue)> {
+    fn from(headers: OrderedHeaders) -> Self {
+        headers.0
+    }
+}
+
+impl AsRef<[(HeaderName, HeaderValue)]> for OrderedHeaders {
+    fn as_ref(&self) -> &[(HeaderName, HeaderValue)] {
+        &self.0
+    }
+}
+
+impl IntoIterator for OrderedHeaders {
+    type Item = (HeaderName, HeaderValue);
+    type IntoIter = std::vec::IntoIter<(HeaderName, HeaderValue)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a OrderedHeaders {
+    type Item = &'a (HeaderName, HeaderValue);
+    type IntoIter = std::slice::Iter<'a, (HeaderName, HeaderValue)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }

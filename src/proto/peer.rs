@@ -46,6 +46,20 @@ pub enum PollMessage {
     Server(Request<()>),
 }
 
+// PRISMITM-DFM: attach wire-ordered regular headers to decoded requests and responses.
+impl PollMessage {
+    pub(crate) fn insert_ordered_headers(&mut self, ordered: crate::ext::OrderedHeaders) {
+        match self {
+            PollMessage::Client(response) => {
+                response.extensions_mut().insert(ordered);
+            }
+            PollMessage::Server(request) => {
+                request.extensions_mut().insert(ordered);
+            }
+        }
+    }
+}
+
 // ===== impl Dyn =====
 
 impl Dyn {

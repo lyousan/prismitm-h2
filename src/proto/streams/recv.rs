@@ -65,6 +65,10 @@ pub(super) struct Recv {
 
     /// Latest local SETTINGS baseline queued before new request HEADERS.
     sent_initial_window_sz: WindowSize,
+
+    // PRISMITM-DFM: bypass the 50% coalescing threshold for one pending
+    // connection WINDOW_UPDATE after an explicit target window increase.
+    force_conn_window_update: bool,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,7 @@ impl Recv {
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             initial_target_stream_window_sz: None,
             sent_initial_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            force_conn_window_update: false,
         }
     }
 
@@ -250,7 +255,8 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
-        let (pseudo, fields) = frame.into_parts();
+        // PRISMITM-DFM: retain wire-ordered regular headers alongside HeaderMap.
+        let (pseudo, fields, ordered_fields) = frame.into_parts_with_order();
 
         if pseudo.protocol.is_some()
             && counts.peer().is_server()
@@ -266,9 +272,13 @@ impl Recv {
         }
 
         if !pseudo.is_informational() {
-            let message = counts
+            let mut message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
+            // PRISMITM-DFM: attach wire-ordered regular headers to incoming Request/Response.
+            if let Some(ordered) = ordered_fields {
+                message.insert_ordered_headers(ordered);
+            }
 
             // Push the frame onto the stream's recv buffer
             stream
@@ -286,9 +296,13 @@ impl Recv {
         } else {
             // This is an informational response (1xx status code)
             // Convert to response and store it for polling
-            let message = counts
+            let mut message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
+            // PRISMITM-DFM: attach wire-ordered regular headers to informational responses too.
+            if let Some(ordered) = ordered_fields {
+                message.insert_ordered_headers(ordered);
+            }
 
             tracing::trace!("Received informational response: stream_id={:?}", stream_id);
 
@@ -468,9 +482,14 @@ impl Recv {
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity().is_some()
-            && let Some(task) = task.take()
-        {
+        // PRISMITM-DFM: honor pending explicit target increase while keeping
+        // 50% coalescing for steady-state DATA releases.
+        let has_update = if self.force_conn_window_update {
+            self.flow.unclaimed_capacity_unthresholded().is_some()
+        } else {
+            self.flow.unclaimed_capacity().is_some()
+        };
+        if has_update && let Some(task) = task.take() {
             task.wake();
         }
     }
@@ -569,16 +588,26 @@ impl Recv {
             .checked_size();
         if target > current {
             self.flow.assign_capacity(target - current)?;
+            // PRISMITM-DFM: emit any positive connection WINDOW_UPDATE delta
+            // (including < 32,767) triggered by an explicit target increase.
+            if self.flow.unclaimed_capacity_unthresholded().is_some() {
+                self.force_conn_window_update = true;
+            }
         } else {
             self.flow.claim_capacity(current - target)?;
+            if self.flow.unclaimed_capacity_unthresholded().is_none() {
+                self.force_conn_window_update = false;
+            }
         }
 
-        // If changing the target capacity means we gained a bunch of capacity,
-        // enough that we went over the update threshold, then schedule sending
-        // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some()
-            && let Some(task) = task.take()
-        {
+        // If changing the target capacity means we gained capacity that should
+        // be advertised to the peer, schedule sending a connection WINDOW_UPDATE.
+        let has_update = if self.force_conn_window_update {
+            self.flow.unclaimed_capacity_unthresholded().is_some()
+        } else {
+            self.flow.unclaimed_capacity().is_some()
+        };
+        if has_update && let Some(task) = task.take() {
             task.wake();
         }
         Ok(())
@@ -1159,7 +1188,16 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        // PRISMITM-DFM: bypass the 50% coalescing floor when an explicit target
+        // connection window increase requested an immediate update, then reset
+        // back to normal coalescing for steady-state DATA flow control.
+        let unclaimed = if self.force_conn_window_update {
+            self.flow.unclaimed_capacity_unthresholded()
+        } else {
+            self.flow.unclaimed_capacity()
+        };
+
+        if let Some(incr) = unclaimed {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1175,6 +1213,10 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
+
+            self.force_conn_window_update = false;
+        } else {
+            self.force_conn_window_update = false;
         }
 
         Ok(BufferStatus::Complete)
