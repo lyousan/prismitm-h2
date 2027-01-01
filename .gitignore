@@ -16,5 +16,12 @@ hfuzz_workspace
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 DATA.md
-AGENTS.md
-.agents/
+
+# Keep the shared Hook and skills-lock.json; installations are local.
+**/.agents
+!/.agents/
+/.agents/*
+!/.agents/hooks.json
+/.codegraph/
+/.jsk/
+/.codex/
